@@ -2,6 +2,7 @@ package com.example.service
 
 import android.content.Intent
 import android.os.Process
+import com.example.data.DroidCtlConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,12 +49,22 @@ object DroidCtlRuntimeState {
     val snapshot: StateFlow<RuntimeSnapshot> = _snapshot.asStateFlow()
 
     private val appForegroundFlag = AtomicBoolean(false)
+    private val hadScreenshotConsentSinceBoot = AtomicBoolean(false)
+
+    @Volatile
+    private var activeConfig: DroidCtlConfig = DroidCtlConfig()
 
     @Volatile
     private var mediaProjectionResultCode: Int? = null
 
     @Volatile
     private var mediaProjectionData: Intent? = null
+
+    fun currentConfig(): DroidCtlConfig = activeConfig
+
+    fun updateCurrentConfig(config: DroidCtlConfig) {
+        activeConfig = config
+    }
 
     fun setAppInForeground(inForeground: Boolean) {
         appForegroundFlag.set(inForeground)
@@ -64,6 +75,7 @@ object DroidCtlRuntimeState {
     fun setMediaProjectionConsent(resultCode: Int, data: Intent) {
         mediaProjectionResultCode = resultCode
         mediaProjectionData = Intent(data)
+        hadScreenshotConsentSinceBoot.set(true)
         _snapshot.update { it.copy(screenshotAuthorized = true) }
     }
 
@@ -77,6 +89,16 @@ object DroidCtlRuntimeState {
         val code = mediaProjectionResultCode ?: return null
         val intent = mediaProjectionData ?: return null
         return code to Intent(intent)
+    }
+
+    /**
+     * 判断当前是否自进程启动/设备重启以来从未完成过 MediaProjection 截图授权。
+     */
+    fun isScreenshotUnauthorizedSinceBoot(): Boolean =
+        mediaProjectionResultCode == null && !hadScreenshotConsentSinceBoot.get()
+
+    fun resetScreenshotBootFlag() {
+        hadScreenshotConsentSinceBoot.set(false)
     }
 
     fun update(transform: (RuntimeSnapshot) -> RuntimeSnapshot) {

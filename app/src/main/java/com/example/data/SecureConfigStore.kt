@@ -1,6 +1,8 @@
 package com.example.data
 
 import android.content.Context
+import com.example.logging.DroidCtlLogger
+import com.example.service.DroidCtlRuntimeState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,7 +15,7 @@ class SecureConfigStore(
     private val cipher: KeyCipher
 ) {
     private val lock = Any()
-    private val _config = MutableStateFlow(loadInternal())
+    private val _config = MutableStateFlow(loadInternal().also(::syncRuntimeConfig))
     val config: StateFlow<DroidCtlConfig> = _config.asStateFlow()
 
     fun current(): DroidCtlConfig = _config.value
@@ -30,13 +32,20 @@ class SecureConfigStore(
                 tmpFile.delete()
             }
             _config.value = newConfig
+            syncRuntimeConfig(newConfig)
         }
     }
 
     fun reload(): DroidCtlConfig {
         val loaded = loadInternal()
         _config.value = loaded
+        syncRuntimeConfig(loaded)
         return loaded
+    }
+
+    private fun syncRuntimeConfig(cfg: DroidCtlConfig) {
+        DroidCtlRuntimeState.updateCurrentConfig(cfg)
+        DroidCtlLogger.setSensitiveAuthToken(cfg.authToken)
     }
 
     private fun loadInternal(): DroidCtlConfig {

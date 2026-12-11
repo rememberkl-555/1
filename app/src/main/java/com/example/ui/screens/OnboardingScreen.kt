@@ -161,7 +161,7 @@ fun OnboardingScreen(
                     value = relayHost,
                     onValueChange = { relayHost = it },
                     label = { Text("中转机 IP / 域名") },
-                    placeholder = { Text("例如 178.239.117.71") },
+                    placeholder = { Text("例如 203.0.113.13") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -403,8 +403,8 @@ fun OnboardingScreen(
                         errorMessage = "SSH 端口必须在 1 到 65535 之间。"
                         return@Button
                     }
-                    if (parsedRemote == null || parsedRemote !in 1..65535) {
-                        errorMessage = "远端落点端口必须在 1 到 65535 之间。"
+                    if (parsedRemote == null || !DroidCtlConfig.isValidRemoteBindPort(parsedRemote)) {
+                        errorMessage = "远端落点端口必须在 ${DroidCtlConfig.REMOTE_BIND_PORT_MIN}-${DroidCtlConfig.REMOTE_BIND_PORT_MAX} 之间。"
                         return@Button
                     }
                     if (privateKeyPem.isBlank()) {
@@ -442,7 +442,9 @@ fun OnboardingScreen(
                             relayHost = relayHost.trim(),
                             relayPort = relayPort.toIntOrNull()?.coerceIn(1, 65535) ?: 22,
                             relayUser = relayUser.trim().ifEmpty { "root" },
-                            remoteBindPort = remoteBindPort.toIntOrNull()?.coerceIn(1, 65535) ?: 18765,
+                            remoteBindPort = remoteBindPort.toIntOrNull()
+                                ?.coerceIn(DroidCtlConfig.REMOTE_BIND_PORT_MIN, DroidCtlConfig.REMOTE_BIND_PORT_MAX)
+                                ?: DroidCtlConfig.DEFAULT_REMOTE_BIND_PORT,
                             publicMcpUrl = publicUrl.trim(),
                             sshPrivateKeyPem = privateKeyPem,
                             sshPublicKeyOpenSsh = publicKeyOpenSsh,

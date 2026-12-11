@@ -133,11 +133,23 @@ class DroidCtlLogger(private val logFile: File) {
         private val PHONE_TOKEN_REGEX = Regex("(/phone-)([A-Za-z0-9._~-]+)")
         private val AUTH_HEADER_REGEX = Regex("(?i)(Authorization:\\s*(?:Bearer|Basic)\\s+)([^\\s,;]+)")
 
+        @Volatile
+        private var sensitiveAuthToken: String = ""
+
+        fun setSensitiveAuthToken(token: String) {
+            sensitiveAuthToken = token.trim()
+        }
+
         fun redactSecrets(input: String): String {
-            return input
+            var scrubbed = input
                 .replace(PEM_BLOCK_REGEX, "[REDACTED_PRIVATE_KEY]")
                 .replace(PHONE_TOKEN_REGEX, "$1[REDACTED]")
                 .replace(AUTH_HEADER_REGEX, "$1[REDACTED]")
+            val activeToken = sensitiveAuthToken
+            if (activeToken.length >= 6) {
+                scrubbed = scrubbed.replace(activeToken, "[REDACTED_AUTH_TOKEN]")
+            }
+            return scrubbed
         }
 
         @Volatile

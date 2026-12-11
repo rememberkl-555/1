@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -15,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -30,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -43,6 +47,7 @@ class DroidCtlService : Service() {
     private var tunnelManager: SshReverseTunnelManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var notificationObserverJob: Job? = null
+    private var screenshotCheckJob: Job? = null
 
     private val networkValidated = MutableStateFlow(false)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -52,6 +57,7 @@ class DroidCtlService : Service() {
         logger = DroidCtlLogger.getInstance(this)
         configStore = SecureConfigStore.getInstance(this)
         ensureServiceNotificationChannel()
+        ensureActionChannel(this)
         registerNetworkMonitor()
         observeRuntimeForNotification()
     }
@@ -117,9 +123,24 @@ class DroidCtlService : Service() {
         val tunnel = SshReverseTunnelManager(config, networkValidated, logger)
         tunnelManager = tunnel
         tunnel.start()
+
+        scheduleScreenshotConsentReminder()
+    }
+
+    private fun scheduleScreenshotConsentReminder() {
+        screenshotCheckJob?.cancel()
+        screenshotCheckJob = serviceScope.launch {
+            delay(3_000L)
+            if (DroidCtlRuntimeState.getMediaProjectionConsent() == null) {
+                logger.info("检测到 MediaProjection 截图尚未授权，已发送高优先级操作提醒通知。")
+                notifyNeedsScreenshotConsent(this@DroidCtlService)
+            }
+        }
     }
 
     private fun stopEngine() {
+        screenshotCheckJob?.cancel()
+        screenshotCheckJob = null
         runCatching { tunnelManager?.stop() }
         tunnelManager = null
         runCatching { mcpServer?.stop() }
@@ -232,7 +253,7 @@ class DroidCtlService : Service() {
         try {
             ServiceCompat.startForeground(this, SERVICE_NOTIFICATION_ID, notification, fgsTypes)
         } catch (e: SecurityException) {
-            // Fallback to specialUse only if MediaProjection token was revoked
+            // 若 MediaProjection 令牌已失效，回退到 specialUse 保持常驻不崩溃
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 ServiceCompat.startForeground(
                     this,
@@ -313,12 +334,68 @@ class DroidCtlService : Service() {
 
     companion object {
         const val SERVICE_CHANNEL_ID = "droidctl_service_channel"
-        const val SERVICE_NOTIFICATION_ID = 1001
+        const val CHANNEL_ACTION = "droidctl_action"
+        const val SERVICE_NOTIFICATION_ID = 1000
+        const val NOTIF_ID_SCREENSHOT = 1001
 
         const val ACTION_START = "com.example.action.START_DROIDCTL"
         const val ACTION_RESTART = "com.example.action.RESTART_DROIDCTL"
         const val ACTION_STOP = "com.example.action.STOP_DROIDCTL"
         const val ACTION_REFRESH_PROJECTION_TYPE = "com.example.action.REFRESH_PROJECTION_TYPE"
+
+        fun ensureActionChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java) ?: return
+                val ch = NotificationChannel(
+                    CHANNEL_ACTION,
+                    "DroidCtl 需要你操作",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "截图授权、隧道断开等需要人工处理的事件"
+                    setShowBadge(true)
+                }
+                nm.createNotificationChannel(ch)
+            }
+        }
+
+        fun notifyNeedsScreenshotConsent(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            ensureActionChannel(context)
+            val open = PendingIntent.getActivity(
+                context,
+                1001,
+                Intent(context, MainActivity::class.java)
+                    .putExtra("goto", "status")
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    ),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val notification = NotificationCompat.Builder(context, CHANNEL_ACTION)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle("截图功能待授权")
+                .setContentText("手机重启后 MediaProjection 需要重新授权，点此前往状态页")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+            runCatching {
+                NotificationManagerCompat.from(context).notify(NOTIF_ID_SCREENSHOT, notification)
+            }
+        }
+
+        fun cancelScreenshotConsentNotification(context: Context) {
+            runCatching {
+                NotificationManagerCompat.from(context).cancel(NOTIF_ID_SCREENSHOT)
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, DroidCtlService::class.java).setAction(ACTION_START)

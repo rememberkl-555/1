@@ -17,3 +17,10 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# 禁止把任务书/笔记/凭据/签名文件提交进仓库
+/public/assets/aistudio/
+*.txt.notes
+*.jks
+*.keystore
+

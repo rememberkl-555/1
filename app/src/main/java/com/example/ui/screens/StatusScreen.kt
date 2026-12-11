@@ -163,8 +163,9 @@ fun StatusScreen(
                     )
                     ReadinessTile(
                         title = "屏幕截图授权",
-                        subtitle = if (permissions.screenshotAuthorized) "投屏截图已就绪" else "点击开启授权",
+                        subtitle = if (permissions.screenshotAuthorized) "投屏截图已就绪" else "未授权 · 点此开启",
                         granted = permissions.screenshotAuthorized,
+                        urgentAlert = !permissions.screenshotAuthorized,
                         icon = Icons.Filled.Screenshot,
                         tag = "perm_screenshot_card",
                         onClick = onRequestScreenCapture,
@@ -580,14 +581,24 @@ private fun ReadinessTile(
     icon: ImageVector,
     tag: String,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    urgentAlert: Boolean = false
 ) {
     val ext = DroidCtlThemeTokens.extended
     val statusColor = if (granted) ext.liveGreen else ext.warningAmber
+    val containerColor = when {
+        urgentAlert && !granted -> ext.warningAmberContainer
+        else -> MaterialTheme.colorScheme.surface
+    }
+    val borderColor = when {
+        granted -> ext.liveGreen.copy(alpha = 0.3f)
+        urgentAlert -> ext.warningAmber
+        else -> ext.subtleBorder
+    }
     Card(
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, if (granted) ext.liveGreen.copy(alpha = 0.3f) else ext.subtleBorder),
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        border = BorderStroke(if (urgentAlert && !granted) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
             .testTag(tag)
             .clickable(onClick = onClick)
@@ -618,14 +629,14 @@ private fun ReadinessTile(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
+                    color = if (urgentAlert && !granted) ext.warningAmber else MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (urgentAlert && !granted) ext.warningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

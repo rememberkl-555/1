@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Base64
 import com.example.service.DroidCtlRuntimeState
+import com.example.service.DroidCtlService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
@@ -23,15 +24,25 @@ data class ScreenshotCaptureResult(
     val byteSize: Int
 )
 
+class ScreenshotUnauthorizedException(
+    val sinceBoot: Boolean,
+    message: String
+) : IllegalStateException(message)
+
 object ScreenCaptureHelper {
 
     suspend fun capture(context: Context): Result<ScreenshotCaptureResult> {
         val consent = DroidCtlRuntimeState.getMediaProjectionConsent()
-            ?: return Result.failure(
-                IllegalStateException(
-                    "尚未授予 MediaProjection 屏幕截图权限。请打开 DroidCtl -> 状态页 -> 点击「屏幕截图授权」开启后再试。"
+        if (consent == null) {
+            val sinceBoot = DroidCtlRuntimeState.isScreenshotUnauthorizedSinceBoot()
+            DroidCtlService.notifyNeedsScreenshotConsent(context)
+            return Result.failure(
+                ScreenshotUnauthorizedException(
+                    sinceBoot = sinceBoot,
+                    message = "尚未授予 MediaProjection 屏幕截图权限。请打开 DroidCtl → 状态页 → 点击「屏幕截图授权」开启后再试。"
                 )
             )
+        }
 
         val projectionManager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
             ?: return Result.failure(IllegalStateException("当前设备不支持 MediaProjectionManager。"))
@@ -54,9 +65,11 @@ object ScreenCaptureHelper {
             projection = projectionManager.getMediaProjection(consent.first, consent.second)
             if (projection == null) {
                 DroidCtlRuntimeState.clearMediaProjectionConsent()
+                DroidCtlService.notifyNeedsScreenshotConsent(context)
                 return Result.failure(
-                    IllegalStateException(
-                        "MediaProjection 授权令牌已过期，请打开 DroidCtl -> 状态页重新点击「屏幕截图授权」。"
+                    ScreenshotUnauthorizedException(
+                        sinceBoot = false,
+                        message = "MediaProjection 授权令牌已过期，请打开 DroidCtl → 状态页重新点击「屏幕截图授权」。"
                     )
                 )
             }
@@ -65,9 +78,15 @@ object ScreenCaptureHelper {
                 object : MediaProjection.Callback() {
                     override fun onStop() {
                         DroidCtlRuntimeState.clearMediaProjectionConsent()
+                        DroidCtlService.notifyNeedsScreenshotConsent(context)
                         if (!deferred.isCompleted) {
                             deferred.complete(
-                                Result.failure(IllegalStateException("系统已停止 MediaProjection 投屏会话。"))
+                                Result.failure(
+                                    ScreenshotUnauthorizedException(
+                                        sinceBoot = false,
+                                        message = "系统已停止 MediaProjection 投屏会话，请回到 DroidCtl → 状态页重新授权。"
+                                    )
+                                )
                             )
                         }
                     }
@@ -139,9 +158,11 @@ object ScreenCaptureHelper {
                 ?: Result.failure(IllegalStateException("等待 MediaProjection 屏幕帧超时。"))
         } catch (e: SecurityException) {
             DroidCtlRuntimeState.clearMediaProjectionConsent()
+            DroidCtlService.notifyNeedsScreenshotConsent(context)
             return Result.failure(
-                IllegalStateException(
-                    "MediaProjection 权限被系统拒绝（${e.message}），请回到 DroidCtl -> 状态页重新授权。"
+                ScreenshotUnauthorizedException(
+                    sinceBoot = false,
+                    message = "MediaProjection 权限被系统拒绝（${e.message}），请回到 DroidCtl → 状态页重新授权。"
                 )
             )
         } catch (e: Exception) {

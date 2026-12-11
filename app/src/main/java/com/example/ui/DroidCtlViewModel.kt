@@ -175,6 +175,34 @@ class DroidCtlViewModel(application: Application) : AndroidViewModel(application
 
     fun logFilePath(): String = logger.logFilePath()
 
+    fun exportConfigJson(overrideConfig: DroidCtlConfig? = null): String {
+        return (overrideConfig ?: config.value).toExportJson().toString(2)
+    }
+
+    fun importConfigJson(
+        rawJson: String,
+        onSuccess: (DroidCtlConfig) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val merged = DroidCtlConfig.importFromJson(config.value, rawJson)
+                configStore.save(merged)
+                logger.info("已从 JSON 导入配置（远端端口=${merged.remoteBindPort}，鉴权模式=${merged.authMode()}；私钥未导入）。")
+                withContext(Dispatchers.Main) {
+                    if (runtime.value.serverPhase == ServerPhase.RUNNING) {
+                        DroidCtlService.restart(appContext)
+                    }
+                    onSuccess(merged)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    onError(e.message ?: "导入文件格式无效，请确认是 DroidCtl 导出的 JSON")
+                }
+            }
+        }
+    }
+
     fun resetToolRunState() {
         _toolRunState.value = ToolRunState.Idle
     }
@@ -275,12 +303,15 @@ class DroidCtlViewModel(application: Application) : AndroidViewModel(application
 
     private fun postMcp(url: String, jsonBody: String): Pair<Int, String> {
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        val request = Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .header("Accept", "application/json, text/event-stream")
             .post(jsonBody.toRequestBody(mediaType))
-            .build()
-        localHttpClient.newCall(request).execute().use { resp ->
+        val token = config.value.authToken.trim()
+        if (token.isNotEmpty()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        localHttpClient.newCall(builder.build()).execute().use { resp ->
             return resp.code to (resp.body?.string() ?: "")
         }
     }

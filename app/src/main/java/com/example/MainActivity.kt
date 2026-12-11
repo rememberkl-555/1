@@ -33,6 +33,8 @@ import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,6 +64,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.DroidCtlConfig
 import com.example.service.DroidCtlRuntimeState
 import com.example.service.DroidCtlService
 import com.example.service.ServerPhase
@@ -71,6 +75,12 @@ import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.StatusScreen
 import com.example.ui.screens.ToolsScreen
 import com.example.ui.theme.DroidCtlTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 enum class DroidCtlTab(
     val route: String,
@@ -85,13 +95,32 @@ enum class DroidCtlTab(
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingNavTarget = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNavIntent(intent)
         enableEdgeToEdge()
         setContent {
             DroidCtlTheme(darkTheme = true) {
-                DroidCtlAppRoot()
+                DroidCtlAppRoot(
+                    pendingNavTarget = pendingNavTarget,
+                    onConsumeNavTarget = { pendingNavTarget.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavIntent(intent)
+    }
+
+    private fun handleNavIntent(intent: Intent?) {
+        val target = intent?.getStringExtra("goto")
+        if (!target.isNullOrBlank()) {
+            pendingNavTarget.value = target
         }
     }
 
@@ -109,9 +138,12 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DroidCtlAppRoot(
+    pendingNavTarget: MutableStateFlow<String?>,
+    onConsumeNavTarget: () -> Unit,
     viewModel: DroidCtlViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val uiScope = rememberCoroutineScope()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val runtime by viewModel.runtime.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
@@ -119,9 +151,33 @@ fun DroidCtlAppRoot(
     val selfTestState by viewModel.selfTestState.collectAsStateWithLifecycle()
     val toolRunState by viewModel.toolRunState.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val navTarget by pendingNavTarget.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(DroidCtlTab.STATUS) }
+    var pendingExportConfig by remember { mutableStateOf<DroidCtlConfig?>(null) }
+    var showImportKeyNotice by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(navTarget) {
+        when (navTarget) {
+            "status" -> {
+                currentTab = DroidCtlTab.STATUS
+                onConsumeNavTarget()
+            }
+            "tools" -> {
+                currentTab = DroidCtlTab.TOOLS
+                onConsumeNavTarget()
+            }
+            "logs" -> {
+                currentTab = DroidCtlTab.LOGS
+                onConsumeNavTarget()
+            }
+            "config" -> {
+                currentTab = DroidCtlTab.CONFIG
+                onConsumeNavTarget()
+            }
+        }
+    }
 
     LaunchedEffect(statusBanner) {
         statusBanner?.let { msg ->
@@ -147,6 +203,7 @@ fun DroidCtlAppRoot(
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             DroidCtlRuntimeState.setMediaProjectionConsent(result.resultCode, result.data!!)
+            DroidCtlService.cancelScreenshotConsentNotification(context)
             if (runtime.serverPhase == ServerPhase.RUNNING) {
                 DroidCtlService.refreshProjectionForegroundType(context)
             }
@@ -154,7 +211,72 @@ fun DroidCtlAppRoot(
         viewModel.refreshPermissions()
     }
 
-    // First-run onboarding wizard until user completes setup
+    val exportDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val cfg = pendingExportConfig
+        pendingExportConfig = null
+        if (uri != null && cfg != null) {
+            val result = runCatching {
+                val jsonText = viewModel.exportConfigJson(cfg)
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonText.toByteArray(StandardCharsets.UTF_8))
+                } ?: error("无法打开写入流")
+            }
+            uiScope.launch {
+                if (result.isSuccess) {
+                    snackbarHostState.showSnackbar("配置已导出（不含 SSH 私钥）。")
+                } else {
+                    snackbarHostState.showSnackbar("导出失败：${result.exceptionOrNull()?.message}")
+                }
+            }
+        }
+    }
+
+    val importDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val readResult = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    input.readBytes().toString(StandardCharsets.UTF_8)
+                } ?: error("无法读取所选文件")
+            }
+            readResult.fold(
+                onSuccess = { raw ->
+                    viewModel.importConfigJson(
+                        rawJson = raw,
+                        onSuccess = {
+                            showImportKeyNotice = true
+                        },
+                        onError = { err ->
+                            uiScope.launch { snackbarHostState.showSnackbar(err) }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    uiScope.launch { snackbarHostState.showSnackbar("读取文件失败：${err.message}") }
+                }
+            )
+        }
+    }
+
+    if (showImportKeyNotice) {
+        AlertDialog(
+            onDismissRequest = { showImportKeyNotice = false },
+            title = { Text("配置已导入") },
+            text = {
+                Text("私钥不在导出文件里，导入后需要重新生成密钥并把新公钥添加到中转机的 authorized_keys。")
+            },
+            confirmButton = {
+                Button(onClick = { showImportKeyNotice = false }) {
+                    Text("我知道了")
+                }
+            }
+        )
+    }
+
+    // 首次启动引导页
     if (!config.hasCompletedOnboarding) {
         OnboardingScreen(
             initialConfig = config,
@@ -323,7 +445,15 @@ fun DroidCtlAppRoot(
                                 config = config,
                                 onSaveConfig = { viewModel.saveConfig(it, restartIfRunning = true) },
                                 onGenerateKey = viewModel::generateKeyPair,
-                                onImportPrivateKey = viewModel::importPrivateKey
+                                onImportPrivateKey = viewModel::importPrivateKey,
+                                onRequestExportConfig = { draft ->
+                                    pendingExportConfig = draft
+                                    val dateStr = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                                    exportDocumentLauncher.launch("droidctl-config-$dateStr.json")
+                                },
+                                onRequestImportConfig = {
+                                    importDocumentLauncher.launch(arrayOf("application/json", "text/plain"))
+                                }
                             )
                         }
                     }

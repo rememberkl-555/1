@@ -16,23 +16,29 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.FileDownload
+import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,7 +64,9 @@ fun ConfigScreen(
     config: DroidCtlConfig,
     onSaveConfig: (DroidCtlConfig) -> Unit,
     onGenerateKey: (SshKeyType, (GeneratedSshKeyPair) -> Unit) -> Unit,
-    onImportPrivateKey: (String, (GeneratedSshKeyPair) -> Unit, (String) -> Unit) -> Unit
+    onImportPrivateKey: (String, (GeneratedSshKeyPair) -> Unit, (String) -> Unit) -> Unit,
+    onRequestExportConfig: (DroidCtlConfig) -> Unit,
+    onRequestImportConfig: () -> Unit
 ) {
     val ext = DroidCtlThemeTokens.extended
     val clipboard = LocalClipboardManager.current
@@ -69,6 +77,7 @@ fun ConfigScreen(
     var remoteBindPort by rememberSaveable { mutableStateOf(config.remoteBindPort.toString()) }
     var localMcpPort by rememberSaveable { mutableStateOf(config.localMcpPort.toString()) }
     var publicMcpUrl by rememberSaveable { mutableStateOf(config.publicMcpUrl) }
+    var authToken by rememberSaveable { mutableStateOf(config.authToken) }
     var privateKeyPem by rememberSaveable { mutableStateOf(config.sshPrivateKeyPem) }
     var publicKeyOpenSsh by rememberSaveable { mutableStateOf(config.sshPublicKeyOpenSsh) }
     var fingerprint by rememberSaveable { mutableStateOf(config.sshKeyFingerprint) }
@@ -78,13 +87,66 @@ fun ConfigScreen(
     var importPemInput by rememberSaveable { mutableStateOf("") }
     var feedback by rememberSaveable { mutableStateOf<String?>(null) }
     var errorMsg by rememberSaveable { mutableStateOf<String?>(null) }
+    var showTokenExportConfirm by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(config) {
-        if (privateKeyPem.isEmpty() && config.sshPrivateKeyPem.isNotEmpty()) {
+        relayHost = config.relayHost
+        relayPort = config.relayPort.toString()
+        relayUser = config.relayUser
+        remoteBindPort = config.remoteBindPort.toString()
+        localMcpPort = config.localMcpPort.toString()
+        publicMcpUrl = config.publicMcpUrl
+        authToken = config.authToken
+        autoStartOnBoot = config.autoStartOnBoot
+        keepWakeLock = config.keepWakeLock
+        if (config.sshPrivateKeyPem.isNotEmpty()) {
             privateKeyPem = config.sshPrivateKeyPem
             publicKeyOpenSsh = config.sshPublicKeyOpenSsh
             fingerprint = config.sshKeyFingerprint
         }
+    }
+
+    fun buildDraftConfig(): DroidCtlConfig = config.copy(
+        relayHost = relayHost.trim(),
+        relayPort = relayPort.toIntOrNull()?.coerceIn(1, 65535) ?: config.relayPort,
+        relayUser = relayUser.trim().ifEmpty { "root" },
+        remoteBindPort = remoteBindPort.toIntOrNull()
+            ?.coerceIn(DroidCtlConfig.REMOTE_BIND_PORT_MIN, DroidCtlConfig.REMOTE_BIND_PORT_MAX)
+            ?: config.remoteBindPort,
+        localMcpPort = localMcpPort.toIntOrNull()?.coerceIn(1024, 65535) ?: config.localMcpPort,
+        publicMcpUrl = publicMcpUrl.trim(),
+        authToken = authToken.trim(),
+        sshPrivateKeyPem = privateKeyPem,
+        sshPublicKeyOpenSsh = publicKeyOpenSsh,
+        sshKeyFingerprint = fingerprint,
+        autoStartOnBoot = autoStartOnBoot,
+        keepWakeLock = keepWakeLock,
+        hasCompletedOnboarding = true
+    )
+
+    if (showTokenExportConfirm) {
+        AlertDialog(
+            onDismissRequest = { showTokenExportConfirm = false },
+            title = { Text("确认导出含令牌的配置") },
+            text = {
+                Text("导出文件含应用层令牌，请确认存储位置安全（SSH 私钥不会被导出）。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showTokenExportConfirm = false
+                        onRequestExportConfig(buildDraftConfig())
+                    }
+                ) {
+                    Text("继续导出")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTokenExportConfirm = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 
     LazyColumn(
@@ -98,7 +160,7 @@ fun ConfigScreen(
                     value = relayHost,
                     onValueChange = { relayHost = it },
                     label = { Text("中转机 SSH 主机 / IP") },
-                    placeholder = { Text("例如 178.239.117.71") },
+                    placeholder = { Text("例如 203.0.113.13") },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -135,7 +197,7 @@ fun ConfigScreen(
                     OutlinedTextField(
                         value = remoteBindPort,
                         onValueChange = { remoteBindPort = it.filter(Char::isDigit) },
-                        label = { Text("远端落点端口") },
+                        label = { Text("远端落点端口 (18765-18799)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier
@@ -153,6 +215,11 @@ fun ConfigScreen(
                             .testTag("config_local_mcp_port")
                     )
                 }
+                Text(
+                    text = "当前使用端口 ${remoteBindPort.ifBlank { "18765" }}（允许 18765-18799；已被其他设备占用时会连接失败）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 OutlinedTextField(
                     value = publicMcpUrl,
                     onValueChange = { publicMcpUrl = it },
@@ -163,6 +230,52 @@ fun ConfigScreen(
                         .fillMaxWidth()
                         .testTag("config_public_url")
                 )
+                OutlinedTextField(
+                    value = authToken,
+                    onValueChange = { authToken = it },
+                    label = { Text("应用层令牌（可选，Bearer 鉴权）") },
+                    placeholder = { Text("留空则不校验；非空需携带 Authorization: Bearer") },
+                    singleLine = true,
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                authToken = DroidCtlConfig.generateRandomAuthToken()
+                                feedback = "已生成随机 32 位应用层令牌，记得保存配置并在 nginx 透传 Authorization 头。"
+                            },
+                            modifier = Modifier.testTag("config_gen_auth_token")
+                        ) {
+                            Icon(Icons.Filled.AutoFixHigh, contentDescription = "随机生成应用层令牌")
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("config_auth_token")
+                )
+                if (authToken.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = ext.infoCyanContainer,
+                        border = BorderStroke(1.dp, ext.infoCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "已启用应用层 Bearer 鉴权（请确保 nginx 配置 proxy_set_header Authorization \$http_authorization;）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.infoCyan
+                            )
+                            Text(
+                                text = "${publicMcpUrl.ifBlank { "https://mcp.example.com/phone-<TOKEN>/mcp" }} + 请求头 Authorization: Bearer <AUTH_TOKEN>",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -301,6 +414,49 @@ fun ConfigScreen(
         }
 
         item {
+            ConfigCard(title = "配置迁移（导入 / 导出 JSON）") {
+                Text(
+                    text = "换机或重装时可导出中转地址、端口、公网 URL、应用层令牌与公钥为 JSON 文件；SSH 私钥永远不会导出。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (authToken.isNotBlank()) {
+                                showTokenExportConfirm = true
+                            } else {
+                                onRequestExportConfig(buildDraftConfig())
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("config_export_button")
+                    ) {
+                        Icon(Icons.Filled.FileUpload, contentDescription = "导出配置", modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导出配置")
+                    }
+                    OutlinedButton(
+                        onClick = onRequestImportConfig,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("config_import_button")
+                    ) {
+                        Icon(Icons.Filled.FileDownload, contentDescription = "导入配置", modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导入配置")
+                    }
+                }
+            }
+        }
+
+        item {
             ConfigCard(title = "后台保活与开机自启") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -351,15 +507,16 @@ fun ConfigScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
-                            text = "国产厂商后台自启设置指引",
+                            text = "各厂商后台自启与防冻结设置指引",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "• 小米 / 澎湃 OS：应用信息 -> 开启「自启动」，省电策略选「无限制」。\n" +
-                                "• 华为 / 荣耀：设置 -> 电池 -> 应用启动管理 -> 改为「手动管理」（允许自启动、关联启动、后台活动）。\n" +
-                                "• OPPO / 一加 / 真我：应用信息 -> 耗电管理 -> 允许完全后台行为与自启动。\n" +
-                                "• vivo / iQOO：i 管家 -> 应用管理 -> 权限管理 -> 开启自启动与后台高耗电。",
+                            text = "• 小米 / 澎湃 OS：应用信息 → 开启「自启动」，省电策略选「无限制」，多任务锁定。\n" +
+                                "• 华为 / 荣耀：设置 → 电池 → 应用启动管理 → 改为「手动管理」（自启动/关联启动/后台活动全开）。\n" +
+                                "• OPPO / 一加 / 真我：应用信息 → 耗电管理 → 允许完全后台行为与自启动。\n" +
+                                "• vivo / iQOO：i 管家 → 应用管理 → 权限管理 → 开启自启动与后台高耗电。\n" +
+                                "• 三星 One UI：设置 → 电池 → 后台使用限制 → 将 DroidCtl 加入「从不自动休眠的应用」。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -369,8 +526,9 @@ fun ConfigScreen(
         }
 
         item {
+            val authFlag = if (authToken.isNotBlank()) " -H 'Authorization: Bearer <AUTH_TOKEN>'" else ""
             val localCurl = "curl -sS -X POST http://127.0.0.1:${localMcpPort.ifBlank { "8767" }}/mcp " +
-                "-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' " +
+                "-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'$authFlag " +
                 "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'"
 
             ConfigCard(title = "接口验证命令（curl）") {
@@ -406,7 +564,7 @@ fun ConfigScreen(
                     }
                     if (publicMcpUrl.isNotBlank()) {
                         val pubCurl = "curl -sS -X POST ${publicMcpUrl.trim()} " +
-                            "-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' " +
+                            "-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream'$authFlag " +
                             "-d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'"
                         OutlinedButton(
                             onClick = {
@@ -458,8 +616,8 @@ fun ConfigScreen(
                         errorMsg = "SSH 端口必须在 1 到 65535 之间。"
                         return@Button
                     }
-                    if (parsedRemote == null || parsedRemote !in 1..65535) {
-                        errorMsg = "远端落点端口必须在 1 到 65535 之间。"
+                    if (parsedRemote == null || !DroidCtlConfig.isValidRemoteBindPort(parsedRemote)) {
+                        errorMsg = "远端落点端口必须在 ${DroidCtlConfig.REMOTE_BIND_PORT_MIN}-${DroidCtlConfig.REMOTE_BIND_PORT_MAX} 之间。"
                         return@Button
                     }
                     if (parsedLocal == null || parsedLocal !in 1024..65535) {
@@ -475,6 +633,7 @@ fun ConfigScreen(
                             remoteBindPort = parsedRemote,
                             localMcpPort = parsedLocal,
                             publicMcpUrl = publicMcpUrl.trim(),
+                            authToken = authToken.trim(),
                             sshPrivateKeyPem = privateKeyPem,
                             sshPublicKeyOpenSsh = publicKeyOpenSsh,
                             sshKeyFingerprint = fingerprint,
@@ -507,7 +666,7 @@ fun ConfigScreen(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "不收集任何用户数据；私钥始终保存在本机 Android Keystore 加密存储中。",
+                    text = "不收集任何用户数据；私钥始终保存在本机 Android Keystore 加密存储中，永不导出。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

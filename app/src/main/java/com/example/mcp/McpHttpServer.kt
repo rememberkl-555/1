@@ -8,23 +8,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.UUID
 
 class McpHttpServer(
     private val port: Int,
     private val protocolHandler: McpProtocolHandler,
-    private val logger: DroidCtlLogger
+    private val logger: DroidCtlLogger,
+    private val sseHeartbeatCount: Int = DEFAULT_SSE_HEARTBEAT_COUNT,
+    private val sseHeartbeatIntervalMs: Long = DEFAULT_SSE_HEARTBEAT_INTERVAL_MS
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -64,6 +70,7 @@ class McpHttpServer(
                 while (isActive && !socket.isClosed) {
                     try {
                         val client = socket.accept()
+                        // 每个连接独立协程并发处理，避免 GET /mcp SSE 长连接阻塞其他 POST 工具调用
                         launch { handleClient(client) }
                     } catch (_: SocketException) {
                         break
@@ -110,7 +117,7 @@ class McpHttpServer(
             val incomingSessionId = request.headers["mcp-session-id"]
             val sessionId = incomingSessionId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
 
-            // Note (§8.2): Do NOT reject Host headers (nginx rewrites Host: 127.0.0.1:8767).
+            // 注意：绝不拒绝 nginx 改写后的 Host 头（如 Host: 127.0.0.1:8767），避免误报 421。
             when {
                 path == "/health" && request.method == "GET" -> {
                     val snap = DroidCtlRuntimeState.snapshot.value
@@ -119,6 +126,7 @@ class McpHttpServer(
                         put("server", McpProtocolHandler.SERVER_NAME)
                         put("pid", snap.pid)
                         put("tunnel_phase", snap.tunnelPhase.name)
+                        put("auth_mode", DroidCtlRuntimeState.currentConfig().authMode())
                     }.toString()
                     writeResponse(output, 200, "OK", health, sessionId = null)
                 }
@@ -130,35 +138,40 @@ class McpHttpServer(
                         reason = "No Content",
                         body = null,
                         extraHeaders = mapOf(
-                            "Allow" to "POST, OPTIONS",
-                            "Access-Control-Allow-Methods" to "POST, OPTIONS",
-                            "Access-Control-Allow-Headers" to "Content-Type, Accept, Mcp-Session-Id"
+                            "Allow" to "GET, POST, OPTIONS",
+                            "Access-Control-Allow-Methods" to "GET, POST, OPTIONS",
+                            "Access-Control-Allow-Headers" to "Content-Type, Accept, Authorization, Mcp-Session-Id"
                         )
                     )
                 }
 
                 path == "/mcp" && request.method == "GET" -> {
-                    val err = JSONObject().apply {
-                        put("jsonrpc", "2.0")
-                        put("id", JSONObject.NULL)
-                        put(
-                            "error",
-                            JSONObject().apply {
-                                put("code", -32600)
-                                put("message", "Method Not Allowed: use POST /mcp with application/json")
-                            }
+                    if (checkAuth(request) == 401) {
+                        respondUnauthorized(output)
+                        return
+                    }
+                    if (!acceptsEventStream(request)) {
+                        val err = JSONObject().apply {
+                            put("error", "Not Acceptable: Accept must allow text/event-stream")
+                        }.toString()
+                        writeResponse(
+                            output = output,
+                            statusCode = 406,
+                            reason = "Not Acceptable",
+                            body = err
                         )
-                    }.toString()
-                    writeResponse(
-                        output = output,
-                        statusCode = 405,
-                        reason = "Method Not Allowed",
-                        body = err,
-                        extraHeaders = mapOf("Allow" to "POST, OPTIONS")
-                    )
+                        return
+                    }
+                    // SSE 保活连接放宽 socket 读超时，允许 30 秒心跳窗口完整结束
+                    runCatching { client.soTimeout = 0 }
+                    respondEventStreamPing(output, sessionId)
                 }
 
                 path == "/mcp" && request.method == "POST" -> {
+                    if (checkAuth(request) == 401) {
+                        respondUnauthorized(output)
+                        return
+                    }
                     DroidCtlRuntimeState.incrementRequestCount()
                     when (val result = protocolHandler.handleJsonRpc(request.body)) {
                         is McpDispatchResponse.Empty -> {
@@ -179,13 +192,98 @@ class McpHttpServer(
                             "error",
                             JSONObject().apply {
                                 put("code", -32601)
-                                put("message", "Endpoint not found: ${request.method} $path (expected POST /mcp)")
+                                put("message", "Endpoint not found: ${request.method} $path (expected POST or GET /mcp)")
                             }
                         )
                     }.toString()
                     writeResponse(output, 404, "Not Found", err)
                 }
             }
+        }
+    }
+
+    /**
+     * 应用层 Bearer 鉴权（纵深防御）：
+     * - authToken 为空时跳过校验，保持与仅路径令牌模式完全兼容；
+     * - authToken 非空时使用恒定时间比对校验 `Authorization: Bearer <token>`，失败返回 401。
+     */
+    private fun checkAuth(request: HttpRequest): Int? {
+        val expected = DroidCtlRuntimeState.currentConfig().authToken.trim()
+        if (expected.isEmpty()) return null
+
+        val header = request.headers["authorization"]?.trim() ?: return 401
+        if (!header.regionMatches(0, "Bearer ", 0, 7, ignoreCase = true)) {
+            return 401
+        }
+        val got = header.substring(7).trim()
+        val matched = MessageDigest.isEqual(
+            got.toByteArray(StandardCharsets.UTF_8),
+            expected.toByteArray(StandardCharsets.UTF_8)
+        )
+        return if (matched) null else 401
+    }
+
+    private fun respondUnauthorized(output: OutputStream) {
+        val err = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", JSONObject.NULL)
+            put(
+                "error",
+                JSONObject().apply {
+                    put("code", -32001)
+                    put("message", "Unauthorized: missing or invalid Authorization: Bearer token")
+                }
+            )
+        }.toString()
+        writeResponse(
+            output = output,
+            statusCode = 401,
+            reason = "Unauthorized",
+            body = err,
+            extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"droidctl\"")
+        )
+    }
+
+    private fun acceptsEventStream(request: HttpRequest): Boolean {
+        val accept = request.headers["accept"]?.lowercase() ?: return false
+        return accept.contains("text/event-stream") || accept.contains("*/*")
+    }
+
+    /**
+     * GET /mcp 合法空 SSE 流实现（MCP 2025-06-18 Streamable HTTP 兼容）：
+     *
+     * 设计取舍说明（请勿随意改动）：
+     * 1. 不推送任何 JSON-RPC 消息：本服务端暂无主动下推事件，发送空 data 事件会导致客户端 JSON 解析报错，
+     *    仅发送 SSE 规范允许的注释行 `: keepalive\n\n` 用于保活与探测确认。
+     * 2. 默认 6 次 × 5 秒 = 30 秒后主动关闭：若客户端只是建连探测不会重连，相比无限挂起更省电且更易排障。
+     * 3. 必须运行在每连接独立协程（launch { handleClient(client) }）中，防止长连接阻塞 POST /mcp 工具调用。
+     */
+    private suspend fun respondEventStreamPing(output: OutputStream, sessionId: String) {
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: text/event-stream; charset=utf-8\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Connection: keep-alive\r\n")
+            append("X-Accel-Buffering: no\r\n")
+            append("Mcp-Session-Id: ").append(sessionId).append("\r\n")
+            append("\r\n")
+        }
+        try {
+            output.write(header.toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
+
+            val keepaliveBytes = ": keepalive\n\n".toByteArray(StandardCharsets.UTF_8)
+            val count = sseHeartbeatCount.coerceAtLeast(1)
+            for (i in 0 until count) {
+                if (!currentCoroutineContext().isActive) break
+                output.write(keepaliveBytes)
+                output.flush()
+                if (sseHeartbeatIntervalMs > 0L) {
+                    delay(sseHeartbeatIntervalMs)
+                }
+            }
+        } catch (_: IOException) {
+            // 客户端已主动断开 SSE 流，静默退出
         }
     }
 
@@ -280,7 +378,7 @@ class McpHttpServer(
             if (chunkSize > allowed) {
                 readFixedBytes(input, chunkSize - allowed)
             }
-            readLineCrlf(input) // trailing CRLF after chunk
+            readLineCrlf(input)
         }
         return out.toByteArray()
     }
@@ -318,5 +416,7 @@ class McpHttpServer(
 
     companion object {
         private const val MAX_REQUEST_BYTES = 2 * 1024 * 1024 // 2 MB max JSON-RPC payload
+        const val DEFAULT_SSE_HEARTBEAT_COUNT = 6
+        const val DEFAULT_SSE_HEARTBEAT_INTERVAL_MS = 5_000L
     }
 }

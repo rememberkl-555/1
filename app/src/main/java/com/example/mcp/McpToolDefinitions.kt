@@ -23,7 +23,7 @@ object McpToolDefinitions {
     fun allTools(): List<McpToolSpec> = listOf(
         McpToolSpec(
             name = "env_check",
-            description = "检查 Android 系统版本、机型、支持的 ABI、服务 PID、SSH 隧道状态及各项权限就绪情况。只读操作，无副作用。",
+            description = "检查 Android 设备信息、进程 UID/包名、能力声明（capabilities）、鉴权模式（auth_mode）、服务 PID、SSH 隧道状态及各项权限就绪情况。只读操作，无副作用。",
             category = "系统",
             requiredPermissionNote = "无需额外权限",
             sampleArgumentsJson = "{}",
@@ -34,7 +34,7 @@ object McpToolDefinitions {
         ),
         McpToolSpec(
             name = "sh_exec",
-            description = "以应用 UID 身份通过 ProcessBuilder 执行 Shell 命令。超时单位为秒（默认 20 秒，最大 120 秒）。副作用取决于所执行命令。",
+            description = "运行在应用沙箱 uid（非 shell、非 root）。可用：echo/cat/ls/find/grep/curl 等普通命令；不可用：pm、input、uiautomator、pkg/pip/apt、su。需要系统级操作请用 app_launch 或等待 Shizuku 接入。超时单位为秒（默认 20 秒，最大 120 秒）。",
             category = "系统",
             requiredPermissionNote = "应用 UID 沙箱权限",
             sampleArgumentsJson = """{"cmd":"uname -a && id","timeout_s":10}""",

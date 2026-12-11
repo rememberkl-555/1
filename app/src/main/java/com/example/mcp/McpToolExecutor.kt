@@ -18,11 +18,13 @@ import android.os.Process
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.example.MainActivity
 import com.example.R
 import com.example.logging.DroidCtlLogger
 import com.example.service.DroidCtlRuntimeState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Headers.Companion.toHeaders
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -48,7 +50,9 @@ data class ToolExecutionResult(
 class McpToolExecutor(
     private val context: Context,
     private val logger: DroidCtlLogger,
-    private val httpClient: OkHttpClient = defaultHttpClient()
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val clipForegroundWaitAttempts: Int = 20,
+    private val clipForegroundWaitDelayMs: Long = 100L
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -85,14 +89,56 @@ class McpToolExecutor(
             pm?.isIgnoringBatteryOptimizations(appContext.packageName) ?: false
         }.getOrDefault(false)
         val notifGranted = runCatching { hasNotificationPermission() }.getOrDefault(false)
+        val screenshotReady = snap.screenshotAuthorized && DroidCtlRuntimeState.getMediaProjectionConsent() != null
+        val uid = Process.myUid()
+        val abis = JSONArray((Build.SUPPORTED_ABIS ?: emptyArray()).toList())
+
+        val deviceObj = JSONObject().apply {
+            put("android_version", Build.VERSION.RELEASE ?: "unknown")
+            put("sdk_int", Build.VERSION.SDK_INT)
+            put("manufacturer", Build.MANUFACTURER ?: "unknown")
+            put("model", Build.MODEL ?: "unknown")
+            put("device_name", Build.DEVICE ?: "unknown")
+            put("abis", abis)
+        }
+
+        val processObj = JSONObject().apply {
+            put("uid", uid)
+            put("package", appContext.packageName)
+            put("is_shell_uid", uid == 2000)
+            put("is_root", uid == 0)
+            put("shizuku_available", false)
+        }
+
+        val capabilitiesObj = JSONObject().apply {
+            put("shell_echo", true)
+            put("read_own_sandbox", true)
+            put("read_sdcard", storageGranted)
+            put("app_launch_intent", true)
+            put("clipboard_read_fg_only", true)
+            put("screenshot_media_projection", screenshotReady)
+            put("pm_install", false)
+            put("input_tap", false)
+            put("uiautomator_dump", false)
+            put("termux_pkg_pip", false)
+        }
+
+        val notesArr = JSONArray().apply {
+            put("sh_exec 运行在应用沙箱 uid，非 shell uid、非 root")
+            put("需要 pm/input/uiautomator 请等待 Phase 2 的 Shizuku 接入")
+        }
 
         val payload = JSONObject().apply {
             put("android_version", Build.VERSION.RELEASE ?: "unknown")
             put("sdk_int", Build.VERSION.SDK_INT)
             put("manufacturer", Build.MANUFACTURER ?: "unknown")
             put("model", Build.MODEL ?: "unknown")
-            put("device", Build.DEVICE ?: "unknown")
-            put("abis", JSONArray((Build.SUPPORTED_ABIS ?: emptyArray()).toList()))
+            put("abis", abis)
+            put("device", deviceObj)
+            put("process", processObj)
+            put("capabilities", capabilitiesObj)
+            put("auth_mode", DroidCtlRuntimeState.currentConfig().authMode())
+            put("notes", notesArr)
             put("pid", Process.myPid())
             put("server_phase", snap.serverPhase.name)
             put("server_bind", snap.localBindAddress)
@@ -102,7 +148,7 @@ class McpToolExecutor(
             put("storage_all_files_granted", storageGranted)
             put("battery_optimization_ignored", batteryOptIgnored)
             put("notification_permission_granted", notifGranted)
-            put("screenshot_authorized", snap.screenshotAuthorized)
+            put("screenshot_authorized", screenshotReady)
             put("app_private_dir", appContext.filesDir.absolutePath)
         }
         return ToolExecutionResult(payload.toString(2))
@@ -335,10 +381,26 @@ class McpToolExecutor(
 
     private suspend fun execClipGet(): ToolExecutionResult {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !DroidCtlRuntimeState.isAppInForeground()) {
-            return ToolExecutionResult(
-                "Android 10 及以上系统限制：读取剪贴板需要应用处于前台（foreground）。请将 DroidCtl 切到前台后重试。",
-                isError = true
-            )
+            // 尝试将 DroidCtl 自动拉起到前台，最多等待 2 秒（受系统后台启动限制，部分 ROM 可能拦截）
+            mainHandler.post {
+                val bringToFront = Intent(appContext, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                }
+                runCatching { appContext.startActivity(bringToFront) }
+            }
+            val attempts = clipForegroundWaitAttempts.coerceAtLeast(1)
+            for (i in 0 until attempts) {
+                if (DroidCtlRuntimeState.isAppInForeground()) break
+                delay(clipForegroundWaitDelayMs.coerceAtLeast(1L))
+            }
+            if (!DroidCtlRuntimeState.isAppInForeground()) {
+                val errJson = JSONObject().apply {
+                    put("error", "clipboard_needs_foreground")
+                    put("hint", "Android 10+ 限制，读剪贴板需要 App 在前台；已尝试自动前置但失败，请手动打开 DroidCtl")
+                    put("auto_tried", true)
+                }
+                return ToolExecutionResult(errJson.toString(2), isError = true)
+            }
         }
         val deferred = CompletableDeferred<ToolExecutionResult>()
         mainHandler.post {
@@ -475,10 +537,22 @@ class McpToolExecutor(
                 ToolExecutionResult(out.toString())
             },
             onFailure = { err ->
-                ToolExecutionResult(
-                    err.message ?: "截屏失败，请先在 DroidCtl -> 状态页完成 MediaProjection 屏幕截图授权。",
-                    isError = true
-                )
+                val payload = if (err is ScreenshotUnauthorizedException) {
+                    JSONObject().apply {
+                        put("error", "media_projection_not_authorized")
+                        put("hint", "打开 DroidCtl → 状态页 → 点击「屏幕截图授权」")
+                        put("auto_resolvable", false)
+                        put("since_boot", err.sinceBoot)
+                    }
+                } else {
+                    JSONObject().apply {
+                        put("error", "screenshot_capture_failed")
+                        put("hint", err.message ?: "截屏失败，请先在 DroidCtl → 状态页完成 MediaProjection 屏幕截图授权。")
+                        put("auto_resolvable", false)
+                        put("since_boot", DroidCtlRuntimeState.isScreenshotUnauthorizedSinceBoot())
+                    }
+                }
+                ToolExecutionResult(payload.toString(2), isError = true)
             }
         )
     }
