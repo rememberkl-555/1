@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">DroidCtl</string>
+    <string name="notification_channel_service_name">DroidCtl 后台常驻服务</string>
+    <string name="notification_channel_service_desc">保持本地 MCP HTTP 服务端与 SSH 反向隧道在后台持续运行。</string>
+    <string name="notification_channel_tool_name">DroidCtl 工具通知</string>
+    <string name="notification_channel_tool_desc">由 MCP notify 工具发送的系统通知。</string>
+    <string name="nav_status">状态</string>
+    <string name="nav_tools">工具</string>
+    <string name="nav_logs">日志</string>
+    <string name="nav_config">配置</string>
+    <string name="action_start">启动</string>
+    <string name="action_stop">停止</string>
+    <string name="action_restart">重启</string>
+    <string name="action_self_test">本地自检</string>
+    <string name="action_save_and_start">保存并启动服务</string>
+    <string name="action_generate_key">生成 SSH 密钥</string>
+    <string name="action_copy_public_key">复制公钥</string>
+    <string name="action_copy_logs">复制</string>
+    <string name="action_clear_logs">清空</string>
+</resources>

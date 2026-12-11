@@ -1,0 +1,6 @@
+{
+  "name": "DroidCtl",
+  "description": "Android 一体化 MCP 服务端应用，内置 SSH 反向隧道与 11 项设备工具。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
